@@ -1258,11 +1258,6 @@ def monitor_positions():
             if px <= tp_px: live_close(sym, "TP", tp_px); continue
             if px >= sl_px: live_close(sym, "SL", sl_px); continue
 
-        if hold_time > 2700 and pct_gain >= 0.8:
-            print(f"  🛡️ {sym}: Position Stagnant tapi sudah Profit ({pct_gain:+.2f}%) — Locking Break-Even/Partial Exit")
-            live_close(sym, "TIME_LIMIT_PROTECTED", px)
-            continue
-
         if hold_time > MAX_HOLD_SECONDS:
             print(f"  ⏰ {sym}: MAX_HOLD_SECONDS terlampaui ({hold_time:.0f}s) — TIME_LIMIT close")
             live_close(sym, "TIME_LIMIT", px)
