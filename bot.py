@@ -1,50 +1,33 @@
 """
-Bot Scalping v23.4 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
+Bot Scalping v23.9 — FULL PAPER MODE (Binance Futures market data, TANPA order ke akun)
 ====================================================================
+UPDATES v23.9:
+- TAMBAH PAPER_ONLY (default True): SELURUH entry & exit murni PAPER (posisi virtual).
+  * TIDAK ADA order ke Binance sama sekali (tidak ada create_order, tidak ada change_leverage).
+  * Harga tetap dari market real (WebSocket mark price), TP/SL/TRAIL/LOSS_TIMEOUT/PROFIT_TIMEOUT
+    sama persis dengan versi real.
+  * Berbeda dengan fase warm-up v23.6: di full paper, hasil paper DICATAT ke statistik
+    (PnL, WR, ATH/ATL, weekly PnL, kill switch, learning), dan logika NORMAL <-> INVERTED
+    tetap berjalan seperti real (loss -> flip mode, profit -> mode tetap).
+  * Label history: [PAPER-NORMAL] / [PAPER-INVERTED].
+  * Set PAPER_ONLY = False untuk kembali ke perilaku v23.8 (warm-up paper lalu real).
+
+UPDATES v23.8:
+- TRAILING STOP: begitu running profit mencapai TRAIL_ACTIVATE_PCT (60%) dari jarak TP,
+  SL otomatis naik ke entry + TRAIL_LOCK_PCT (30%) dari profit tertinggi. SL hanya naik (ratchet).
+- LOSS TIME LIMIT: MAX_LOSS_HOLD_SECONDS 3600 -> 1800 (30 menit).
+
+UPDATES v23.7:
+- PROFIT TIME LIMIT (PROFIT_TIMEOUT) + ATL PnL.
+
 UPDATES v23.6:
-- PAPER WARM-UP SAAT START: begitu bot jalan, entry pertama dilakukan di PAPER (posisi virtual,
-  tanpa order API, harga market real, TP/SL/LOSS_TIMEOUT sama persis). Statistik paper TIDAK
-  dicatat ke _stats / weekly PnL / kill switch / learning (ATH, loss, profit dll) — hanya masuk
-  trade_log sebagai history dengan label [PAPER].
-  * Paper PROFIT -> mode tetap NORMAL, lanjut paper lagi.
-  * Paper LOSS   -> mode pindah ke INVERTED (arah terkunci), fase paper selesai, dan entry
-                    berikutnya langsung REAL di akun dengan mode INVERTED.
-  Diatur lewat PAPER_START_ENABLED.
+- PAPER WARM-UP SAAT START (PAPER_START_ENABLED).
 
 UPDATES v23.5:
-- TARGET MINGGUAN OTOMATIS IKUT MARGIN: margin $3 -> target $2/minggu. Setiap margin naik +$3,
-  target mingguan naik +$2 (margin $6 -> $4 | $9 -> $6 | $12 -> $8 | ... | $300 -> $200 | dst).
-  Rumus: target = 2 x (margin / 3). Diatur lewat WEEKLY_BASE_TARGET_USDT & WEEKLY_TARGET_STEP_USDT.
+- TARGET MINGGUAN OTOMATIS IKUT MARGIN (2 x margin/3).
 
-UPDATES v23.4:
-- TAMBAH LOSS TIME LIMIT: kalau posisi terus-menerus minus selama MAX_LOSS_HOLD_SECONDS
-  (default 3600 detik = 1 jam), posisi langsung di-cut (reason: LOSS_TIMEOUT).
-  Kalau di tengah jalan posisi kembali PROFIT (harga lewat ke sisi untung dari entry),
-  timer minus di-RESET dan baru mulai hitung lagi saat posisi minus kembali.
-  TP & SL fixed USDT tetap berlaku seperti biasa.
-
-UPDATES v23.3:
-- HAPUS SEMUA EXIT BERBASIS WAKTU (MAX_HOLD_SECONDS, stagnant/time-limit exit). Posisi hanya
-  ditutup oleh TP atau SL.
-- TP & SL FIXED dalam USDT, naik bertahap setiap margin naik +$3:
-      Margin $3  -> TP +$1.5 | SL -$1
-      Margin $6  -> TP +$3   | SL -$2
-      Margin $9  -> TP +$4.5 | SL -$3
-      Margin $12 -> TP +$6   | SL -$4     (dan seterusnya: tiap +$3 margin, TP +$1.5 & SL +$1)
-- Harga TP/SL dihitung dari notional asli (qty x harga entry), dan dikompensasi fee (opsional)
-  supaya PnL NET yang kena persis sesuai target.
-- Target mingguan tetap = ORDER_USDT (margin).
-
-UPDATES v23.2:
-- FIXED INVERTED DIRECTION BUG: Memastikan jika NORMAL LOSS di SHORT, INVERTED PASTI LONG (dan sebaliknya).
-- Anti Coin Chaining: Cooldown 15 menit per koin setelah exit.
-- Safe Order Book Fallback.
-
-PERBAIKAN TAMBAHAN (hotfix):
-- FIX RACE CONDITION: slot posisi sekarang TETAP TERISI selama proses close berlangsung,
-  dan baru dilepas SETELAH mode NORMAL/INVERTED di-flip + cooldown koin terpasang.
-- FIX LABEL MODE: entry_mode & execution_side ditentukan bersamaan di awal live_open.
-- FIX DEADLOCK INVERTED: di mode INVERTED arah eksekusi sudah dikunci.
+UPDATES v23.4 s/d v23.2:
+- LOSS TIME LIMIT, TP/SL fixed USDT, anti coin chaining, fix inverted direction, fix race condition.
 """
 
 import sys
@@ -81,7 +64,12 @@ api_secret = os.getenv("API_SECRET")
 # ═══════════════════════════════════════════════════════════════════════════
 #  ACCOUNT CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════════
-USE_DEMO_ACCOUNT = False  # True = Binance Futures Testnet (Demo) | False = Real Binance Mainnet
+USE_DEMO_ACCOUNT = False  # True = Binance Futures Testnet (Demo) | False = Real Binance Mainnet (hanya untuk sumber DATA saat PAPER_ONLY)
+
+# ── FULL PAPER (v23.9) ─────────────────────────────────────────────────────
+# True  = SEMUA trade paper (virtual). Tidak ada order ke Binance. Statistik tetap dicatat.
+# False = perilaku v23.8 (warm-up paper dulu sesuai PAPER_START_ENABLED, lalu real).
+PAPER_ONLY = True
 
 if USE_DEMO_ACCOUNT:
     client = Client(api_key, api_secret, testnet=True)
@@ -123,9 +111,7 @@ LEVERAGE      = 20
 ORDER_USDT    = 3.0     # MARGIN per trade. TP/SL & target mingguan otomatis ikut nilai ini.
 MAX_POSITIONS = 1
 
-# ── PAPER WARM-UP (v23.6) ──────────────────────────────────────────────────
-# True = saat bot start, entry pertama di PAPER dulu (tanpa order API). Setelah paper LOSS,
-# mode pindah ke INVERTED dan entry berikutnya REAL di akun. False = langsung real seperti biasa.
+# ── PAPER WARM-UP (v23.6) — hanya berlaku kalau PAPER_ONLY = False ─────────
 PAPER_START_ENABLED = True
 
 # Strict Volume & Sideway Filters
@@ -152,10 +138,6 @@ MIN_SCORE                  = 58
 SAME_SIDE_EXTRA_SCORE      = 12
 
 # ── FIXED USDT RISK (NAIK BERTAHAP SETIAP MARGIN +$3) ──────────────────────
-# Dasar (margin $3): TP +$1.5 | SL -$1.
-# Setiap margin naik +$3 (MARGIN_STEP): TP naik +$1.5 (TP_STEP_USDT) dan SL naik +$1 (SL_STEP_USDT).
-# Jarak harga TP/SL TETAP di semua margin: TP 2.50% | SL 1.67% dari notional (margin x leverage 20).
-#   margin 3 -> TP 1.5 / SL 1 | margin 6 -> TP 3 / SL 2 | margin 9 -> TP 4.5 / SL 3 | margin 30 -> TP 15 / SL 10
 BASE_MARGIN_USDT = 3.0
 BASE_TP_USDT     = 1.5
 BASE_SL_USDT     = 1.0
@@ -163,15 +145,21 @@ MARGIN_STEP      = 3.0
 TP_STEP_USDT     = 1.5
 SL_STEP_USDT     = 1.0
 
-FEE_RATE          = 0.0004   # taker fee per sisi (0.04%) — dipakai untuk kompensasi fee
+FEE_RATE          = 0.0004   # taker fee per sisi (0.04%)
 FEE_COMPENSATION  = True     # True = PnL NET (setelah fee) yang kena target TP/SL | False = PnL GROSS
 
 COIN_COOLDOWN_SEC = 900    # 15 menit cooldown setelah exit per koin
 
-# ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────────────────
-# Kalau posisi minus TERUS-MENERUS selama durasi ini -> langsung cut (reason: LOSS_TIMEOUT).
-# Kalau posisi sempat kembali profit, timer minus di-reset dan mulai hitung lagi dari 0 saat minus lagi.
-MAX_LOSS_HOLD_SECONDS = 3600   # 1 jam
+# ── LOSS TIME LIMIT ────────────────────────────────────────────────────────
+MAX_LOSS_HOLD_SECONDS = 1800   # 30 menit
+
+# ── PROFIT TIME LIMIT ──────────────────────────────────────────────────────
+MAX_PROFIT_HOLD_SECONDS = 3600   # 1 jam
+
+# ── TRAILING STOP ──────────────────────────────────────────────────────────
+TRAIL_ENABLED      = True
+TRAIL_ACTIVATE_PCT = 0.60
+TRAIL_LOCK_PCT     = 0.30
 
 def tp_sl_usdt(margin: float = None) -> Tuple[float, float]:
     """Return (TP_USDT, SL_USDT) per trade berdasarkan margin (default ORDER_USDT)."""
@@ -183,10 +171,8 @@ def tp_sl_usdt(margin: float = None) -> Tuple[float, float]:
     return max(tp, 0.01), max(sl, 0.01)
 
 # ── TARGET MINGGUAN (NAIK OTOMATIS MENGIKUTI MARGIN) ───────────────────────
-# Margin $3 -> target $2/minggu. Setiap margin naik +$3 (MARGIN_STEP) -> target naik +$2.
-#   margin 3 -> 2 | margin 6 -> 4 | margin 9 -> 6 | margin 12 -> 8 | ... | margin 300 -> 200 | dst
-WEEKLY_BASE_TARGET_USDT = 2.0   # target mingguan saat margin = BASE_MARGIN_USDT
-WEEKLY_TARGET_STEP_USDT = 2.0   # tambahan target mingguan setiap margin naik +MARGIN_STEP
+WEEKLY_BASE_TARGET_USDT = 2.0
+WEEKLY_TARGET_STEP_USDT = 2.0
 
 def weekly_target_usdt(margin: float = None) -> float:
     """Return target PnL mingguan (USDT) berdasarkan margin (default ORDER_USDT)."""
@@ -432,20 +418,12 @@ class AbsorptionDetector:
         return bull_absorb, bear_absorb, " ".join(details)
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  RISK MANAGEMENT — FIXED USDT TP/SL (NAIK BERTAHAP SETIAP MARGIN +$3)
+#  RISK MANAGEMENT — FIXED USDT TP/SL
 # ═══════════════════════════════════════════════════════════════════════════
 
 class DynamicRiskManager:
     @staticmethod
     def calculate_levels(entry_price: float, execution_side: str, atr: float, quantity: float = None) -> Dict[str, float]:
-        """
-        TP/SL ditentukan dari NILAI USDT (lihat tp_sl_usdt), bukan dari ATR/persen:
-            margin 3 -> TP 1.5 / SL 1 | margin 6 -> TP 3 / SL 2 | margin 9 -> TP 4.5 / SL 3 | dst (+1.5 / +1 per +$3 margin)
-        Harga TP/SL = entry +/- (target USDT / notional), notional = quantity x entry
-        (kalau quantity tidak diberikan, dipakai notional ideal = margin x leverage).
-        Jika FEE_COMPENSATION aktif, TP digeser sedikit lebih jauh dan SL sedikit lebih dekat
-        sebesar total fee (buka + tutup) supaya PnL NET kena persis target.
-        """
         atr_pct = (atr / entry_price) if entry_price > 0 else 0.0
 
         tp_usdt, sl_usdt = tp_sl_usdt()
@@ -457,7 +435,7 @@ class DynamicRiskManager:
 
         fee_total = notional * FEE_RATE * 2 if FEE_COMPENSATION else 0.0
         tp_gross = tp_usdt + fee_total
-        sl_gross = max(sl_usdt - fee_total, sl_usdt * 0.2)   # jaga supaya SL tidak jadi ~0
+        sl_gross = max(sl_usdt - fee_total, sl_usdt * 0.2)
 
         tp_pct = tp_gross / notional
         sl_pct = sl_gross / notional
@@ -709,7 +687,7 @@ _lock            = threading.Lock()
 _executor        = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 _rescan_q        = queue.Queue()
 _hot_syms        = deque(maxlen=30)
-_coin_cooldown   = {}  # Track timestamp exit per symbol
+_coin_cooldown   = {}
 
 _ws_mark_price   = {}
 _kline_cache     = {}
@@ -724,7 +702,8 @@ _macro = {"btc": "UNKNOWN"}
 _ks    = {"active": False, "reason": "", "resume": 0, "consec": 0, "daily": 0.0, "day_reset": 0}
 _stats = {
     "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0, "best": 0.0, "worst": 0.0, "ath_pnl": 0.0,
-    "hard_sl": 0, "tp_exit": 0, "time_limit_exit": 0, "regime_block": 0,
+    "atl_pnl": 0.0,
+    "hard_sl": 0, "tp_exit": 0, "time_limit_exit": 0, "profit_time_exit": 0, "trail_exit": 0, "regime_block": 0,
     "wall_veto": 0, "btc_breaker_veto": 0, "spoof_veto": 0, "absorb_entries": 0,
     "low_vol_veto": 0, "same_side_veto": 0,
     "hist": deque(maxlen=200), "start": time.time(),
@@ -744,7 +723,6 @@ def weekly_target_check() -> Tuple[bool, str]:
         _current_iso_year = iso_year
         _current_iso_week = iso_week
 
-    # Target mingguan otomatis mengikuti margin: $3 -> $2, $6 -> $4, $9 -> $6, dst (+$2 tiap margin +$3)
     target = weekly_target_usdt()
     if _weekly_pnl >= target:
         with _lock:
@@ -757,8 +735,8 @@ is_logic_inverted = False
 _inverted_forced_side = None
 _last_failed_execution_side = None
 
-# v23.6: True = bot masih di fase PAPER (entry virtual). Jadi False setelah paper pertama LOSS.
-_paper_phase = PAPER_START_ENABLED
+# v23.6/v23.9: True = posisi masih berupa PAPER. Pada PAPER_ONLY selalu True dan tidak pernah berubah.
+_paper_phase = PAPER_ONLY or PAPER_START_ENABLED
 
 live_positions = {}
 cooldown_list  = {}
@@ -981,15 +959,11 @@ def ks_upd(pnl):
     _ks["consec"] = 0 if pnl >= 0 else _ks["consec"] + 1
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  REAL API BINANCE EXECUTION ENGINE (GUARDED LIVE OPEN & CLOSE)
+#  REAL API BINANCE EXECUTION ENGINE (hanya dipakai kalau PAPER_ONLY = False)
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _fetch_order_fills(sym, order_id, tries=5, delay=0.6):
-    """
-    FIX PNL SYNC: ambil data fill ASLI dari Binance (userTrades) untuk 1 order:
-    harga rata-rata fill, qty, realizedPnl, dan commission (fee) yang sama persis dengan yang tampil di exchange.
-    Return dict, atau None kalau data fill belum tersedia setelah beberapa kali coba.
-    """
+    """Ambil data fill ASLI dari Binance (userTrades) untuk 1 order. Hanya dipakai di mode real."""
     if not order_id:
         return None
     try:
@@ -1009,7 +983,6 @@ def _fetch_order_fills(sym, order_id, tries=5, delay=0.6):
                     tot_quote += p * q
                     realized += float(t.get("realizedPnl", 0.0))
                     c = float(t.get("commission", 0.0))
-                    # fee dalam USDT; kalau dibayar pakai aset lain (mis. BNB) pakai estimasi 0.04%
                     fee += c if t.get("commissionAsset", "USDT") in ("USDT", "USDC", "BUSD") else p * q * 0.0004
                 if tot_qty > 0:
                     return {"avg_price": tot_quote / tot_qty, "qty": tot_qty, "realized_pnl": realized, "fee": fee}
@@ -1019,10 +992,10 @@ def _fetch_order_fills(sym, order_id, tries=5, delay=0.6):
     return None
 
 # ───────────────────────────────────────────────────────────────────────────
-#  PAPER WARM-UP (v23.6) — posisi virtual, TANPA order API, statistik tidak dicatat
+#  PAPER ENGINE — posisi virtual, TANPA order API
 # ───────────────────────────────────────────────────────────────────────────
 
-def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, execution_side):
+def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, execution_side, entry_mode="NORMAL"):
     """Buka posisi PAPER: harga dari market real, TP/SL sama persis dengan real, tidak ada order ke Binance.
     Slot posisi sudah di-reserve oleh live_open (live_positions[sym] = {"_r": True})."""
     px_now = price_live(sym)
@@ -1058,32 +1031,42 @@ def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, exec
         "tp_usdt": risk["tp_usdt"],
         "sl_usdt": risk["sl_usdt"],
         "peak_price": price,
-        "mode": "PAPER",
+        "mode": entry_mode,
         "order_id": None,
         "entry_fee": None,
         "loss_since": None,
+        "profit_since": None,
+        "peak_fav": 0.0,
+        "trail_active": False,
         "paper": True,
     }
 
     with _lock:
         live_positions[sym] = pos
 
+    # v23.9: di full paper, entry dihitung ke statistik
+    if PAPER_ONLY:
+        _stats["trades"] += 1
+        if any("Absorb" in s for s in sigs): _stats["absorb_entries"] += 1
+
     d = "🟢" if execution_side == "LONG" else "🔴"
     print(
-        f"\n  📝{d} [PAPER ENTRY] {sym} EXEC:{execution_side} (Signal:{orig_direction}) @{price:.6g} | "
+        f"\n  📝{d} [PAPER ENTRY] {sym} EXEC:{execution_side} (Signal:{orig_direction} | Mode:{entry_mode}) @{price:.6g} | "
         f"QTY:{q_val:.8g} | TP:+{risk['tp_usdt']:.2f}U @{risk['tp_price']:.6g} | "
         f"SL:-{risk['sl_usdt']:.2f}U @{risk['sl_price']:.6g} | In:{pos['open_time_wita']} WITA | (TIDAK ada order ke Binance)"
     )
 
 def _paper_close(sym, pos, reason, price=None):
-    """Tutup posisi PAPER. Hasil TIDAK masuk _stats / weekly PnL / kill switch / learning.
-    Hanya masuk trade_log (history). Paper PROFIT -> tetap NORMAL & lanjut paper.
-    Paper LOSS -> flip ke INVERTED (arah terkunci), fase paper selesai, entry berikutnya REAL."""
-    global is_logic_inverted, _inverted_forced_side, _last_failed_execution_side, _paper_phase
+    """Tutup posisi PAPER.
+    - PAPER_ONLY = True : hasil DICATAT ke statistik penuh (PnL, weekly, kill switch, learning) dan
+                          logika NORMAL <-> INVERTED berjalan seperti real.
+    - PAPER_ONLY = False: warm-up v23.6 — hasil hanya masuk trade_log; paper LOSS -> INVERTED & fase paper selesai."""
+    global is_logic_inverted, _inverted_forced_side, _last_failed_execution_side, _paper_phase, _weekly_pnl
 
     side = pos["side"]
     q_val = pos["qty"]
     entry = pos["entry"]
+    entry_mode = pos.get("mode", "NORMAL")
 
     px = price_live(sym)
     if px <= 0:
@@ -1108,27 +1091,79 @@ def _paper_close(sym, pos, reason, price=None):
 
     _coin_cooldown[sym] = close_ts + COIN_COOLDOWN_SEC
 
-    if not won:
-        # Paper NORMAL loss -> mulai REAL di mode INVERTED (arah dikunci berlawanan dengan sisi yang loss)
-        _last_failed_execution_side = side
-        is_logic_inverted = True
-        _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
-        _paper_phase = False
-        print(f"  🔄 [PAPER LOSS] Paper {side} LOSS ({pnl:+.4f}U)! Fase PAPER selesai — entry REAL mulai di mode INVERTED, KUNCI arah eksekusi ke: {_inverted_forced_side}")
+    if PAPER_ONLY:
+        # ── FULL PAPER: flip mode seperti live_close ─────────────────────
+        if not won:
+            _last_failed_execution_side = side
+            if not is_logic_inverted:
+                is_logic_inverted = True
+                _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
+                print(f"  🔄 [MODE CHANGE][PAPER] NORMAL {side} LOSS ({pnl:+.4f}U)! Pindah ke INVERTED — KUNCI arah eksekusi ke: {_inverted_forced_side}")
+            else:
+                is_logic_inverted = False
+                _inverted_forced_side = None
+                print(f"  🔄 [MODE CHANGE][PAPER] INVERTED {side} LOSS ({pnl:+.4f}U)! Pindah ke NORMAL — Arah Bebas Sesuai Sinyal.")
+        else:
+            _last_failed_execution_side = None
+            current_mode = "INVERTED" if is_logic_inverted else "NORMAL"
+            forced_str = f" (Locked:{_inverted_forced_side})" if _inverted_forced_side else ""
+            print(f"  ✅ [LOGIC STABLE][PAPER] {side} PROFIT ({pnl:+.4f}U)! Mode Tetap: {current_mode}{forced_str}")
     else:
-        _last_failed_execution_side = None
-        print(f"  ✅ [PAPER PROFIT] Paper {side} PROFIT ({pnl:+.4f}U)! Mode tetap NORMAL — lanjut PAPER sampai ada paper loss.")
+        # ── WARM-UP v23.6 ────────────────────────────────────────────────
+        if not won:
+            _last_failed_execution_side = side
+            is_logic_inverted = True
+            _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
+            _paper_phase = False
+            print(f"  🔄 [PAPER LOSS] Paper {side} LOSS ({pnl:+.4f}U)! Fase PAPER selesai — entry REAL mulai di mode INVERTED, KUNCI arah eksekusi ke: {_inverted_forced_side}")
+        else:
+            _last_failed_execution_side = None
+            print(f"  ✅ [PAPER PROFIT] Paper {side} PROFIT ({pnl:+.4f}U)! Mode tetap NORMAL — lanjut PAPER sampai ada paper loss.")
 
-    # Slot dilepas SETELAH mode ter-flip & cooldown terpasang (sama seperti live_close)
+    # Slot dilepas SETELAH mode ter-flip & cooldown terpasang
     with _lock:
         live_positions.pop(sym, None)
 
+    tag_stat = "(DICATAT ke statistik)" if PAPER_ONLY else "(TIDAK dicatat ke statistik)"
     print(
-        f"  📝{e_icon} [PAPER EXIT] {sym} {side} CLOSE [PAPER] — {reason} | "
-        f"{entry:.6g}→{px:.6g} ({pct:+.3f}%) hold:{hold:.0f}s | PnL Net:{pnl:+.5f}U (Gross:{gross_pnl:+.5f} Fee:{fee_total:.5f}) (EST) | Out:{close_wita} WITA | (TIDAK dicatat ke statistik)"
+        f"  📝{e_icon} [PAPER EXIT] {sym} {side} CLOSE [PAPER-{entry_mode}] — {reason} | "
+        f"{entry:.6g}→{px:.6g} ({pct:+.3f}%) hold:{hold:.0f}s | PnL Net:{pnl:+.5f}U (Gross:{gross_pnl:+.5f} Fee:{fee_total:.5f}) (EST) | Out:{close_wita} WITA | {tag_stat}"
     )
 
-    # History saja — TIDAK menyentuh _stats, _weekly_pnl, ks_upd, learning
+    # ── PENCATATAN STATISTIK (hanya full paper) ─────────────────────────
+    if PAPER_ONLY:
+        learning.add_trade(TradeRecord(
+            symbol=sym, direction=side, entry_price=entry, exit_price=px,
+            pnl=pnl, won=won, regime=pos.get("regime", "UNKNOWN"),
+            signals=pos.get("sigs", []), score=pos.get("score", 0),
+            atr_entry=pos.get("atr", 0), hold_seconds=hold, exit_reason=reason,
+            peak_pct=0.0
+        ))
+
+        _stats["pnl"] += pnl
+        _weekly_pnl += pnl
+        _stats["hist"].append(pnl)
+
+        if _stats["pnl"] > _stats["ath_pnl"]:
+            _stats["ath_pnl"] = _stats["pnl"]
+        if _stats["pnl"] < _stats["atl_pnl"]:
+            _stats["atl_pnl"] = _stats["pnl"]
+
+        ks_upd(pnl)
+
+        if won:
+            _stats["wins"] += 1
+            if pnl > _stats["best"]: _stats["best"] = pnl
+        else:
+            _stats["losses"] += 1
+            if pnl < _stats["worst"]: _stats["worst"] = pnl
+
+        if reason == "SL": _stats["hard_sl"] += 1
+        elif reason == "TP": _stats["tp_exit"] += 1
+        elif reason == "LOSS_TIMEOUT": _stats["time_limit_exit"] += 1
+        elif reason == "PROFIT_TIMEOUT": _stats["profit_time_exit"] += 1
+        elif reason == "TRAIL_SL": _stats["trail_exit"] += 1
+
     trade_log.append({
         "sym": sym, "side": side, "entry": round(entry, 7),
         "exit": round(px, 7), "pnl": round(pnl, 5),
@@ -1137,11 +1172,13 @@ def _paper_close(sym, pos, reason, price=None):
         "reason": reason, "hold": int(hold),
         "in_wita": open_wita,
         "out_wita": close_wita,
-        "mode": "PAPER",
+        "mode": f"PAPER-{entry_mode}" if PAPER_ONLY else "PAPER",
     })
 
     _hot_syms.appendleft(sym)
     _rescan_q.put(1)
+    if PAPER_ONLY:
+        print_inline()
 
 def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_profile):
     global is_logic_inverted, _inverted_forced_side
@@ -1153,8 +1190,7 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
     if orig_direction not in ("LONG", "SHORT"):
         return
 
-    # FIX: execution_side & entry_mode ditentukan BERSAMAAN dari state mode yang sama (snapshot),
-    # supaya label mode selalu konsisten dengan arah yang benar-benar dieksekusi.
+    # execution_side & entry_mode ditentukan BERSAMAAN dari state mode yang sama (snapshot)
     if is_logic_inverted and _inverted_forced_side:
         execution_side = _inverted_forced_side
         entry_mode = "INVERTED"
@@ -1166,13 +1202,14 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         if sym in live_positions or len(live_positions) >= MAX_POSITIONS:
             return
         live_positions[sym] = {"_r": True}
-        paper_now = _paper_phase   # v23.6: snapshot fase saat slot di-reserve
+        paper_now = PAPER_ONLY or _paper_phase   # v23.9: full paper selalu paper
 
-    # v23.6: fase PAPER -> posisi virtual, tidak ada order ke Binance
+    # PAPER -> posisi virtual, tidak ada order ke Binance
     if paper_now:
-        _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, execution_side)
+        _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, execution_side, entry_mode)
         return
 
+    # ─────────────── DI BAWAH INI HANYA JALAN KALAU PAPER_ONLY = False ───────────────
     px_now = price_live(sym)
     if px_now > 0: price = px_now
 
@@ -1209,15 +1246,12 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         with _lock: live_positions.pop(sym, None)
         return
 
-    # FIX PNL SYNC: avgPrice dari respons MARKET order sering 0 -> sebelumnya entry memakai harga mark/ticker (bukan harga fill).
-    # Sekarang entry price & fee diambil dari fill asli exchange.
     entry_fill = _fetch_order_fills(sym, order_res.get("orderId"))
     if entry_fill:
         price = entry_fill["avg_price"]
     else:
         print(f"  ⚠️ [FILL SYNC] Fill ENTRY {sym} belum terbaca dari exchange — entry pakai estimasi harga.")
 
-    # TP/SL fixed USDT: dihitung dari harga entry asli + qty asli
     risk = DynamicRiskManager.calculate_levels(price, execution_side, atr, quantity=q_val)
     open_ts = time.time()
     acc_label = "TESTNET DEMO" if USE_DEMO_ACCOUNT else "REAL MAINNET"
@@ -1244,7 +1278,10 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         "mode": entry_mode,
         "order_id": order_res.get("orderId"),
         "entry_fee": entry_fill["fee"] if entry_fill else None,
-        "loss_since": None,   # v23.4: timestamp mulai minus terus-menerus (None = sedang tidak minus)
+        "loss_since": None,
+        "profit_since": None,
+        "peak_fav": 0.0,
+        "trail_active": False,
     }
 
     with _lock:
@@ -1263,20 +1300,19 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
 def live_close(sym, reason, price=None):
     global is_logic_inverted, _last_failed_execution_side, _inverted_forced_side, _weekly_pnl
 
-    # FIX RACE CONDITION: posisi TIDAK di-pop di awal. Slot tetap terisi (len(live_positions) tetap penuh)
-    # selama proses close, sehingga scanner tidak bisa entry dengan mode lama.
-    # Posisi baru dihapus SETELAH mode di-flip & cooldown koin terpasang (lihat bawah).
+    # Slot tetap terisi selama proses close (anti race condition)
     with _lock:
         pos = live_positions.get(sym)
         if pos is None or pos.get("_r") or pos.get("_closing"):
             return
         pos["_closing"] = True
 
-    # v23.6: posisi PAPER ditutup secara virtual (tanpa order API & tanpa statistik)
+    # Posisi PAPER ditutup secara virtual (tanpa order API)
     if pos.get("paper"):
         _paper_close(sym, pos, reason, price)
         return
 
+    # ─────────────── DI BAWAH INI HANYA JALAN UNTUK POSISI REAL ───────────────
     side = pos["side"]
     q_val = pos["qty"]
     close_side = "SELL" if side == "LONG" else "BUY"
@@ -1296,7 +1332,7 @@ def live_close(sym, reason, price=None):
             price = avg_close_price
     except Exception as e:
         print(f"  ❌ [API CLOSE ERROR] Gagal Tutup Posisi {side} pada {sym}: {e}")
-        pos["_closing"] = False   # posisi masih ada di live_positions, monitor boleh coba lagi
+        pos["_closing"] = False
         return
 
     if price is None or price <= 0:
@@ -1305,8 +1341,6 @@ def live_close(sym, reason, price=None):
     entry = pos["entry"]
     entry_mode = pos.get("mode", "NORMAL")
 
-    # FIX PNL SYNC: PnL diambil dari fill ASLI exchange (harga fill, realizedPnl, fee) — sama dengan yang tampil di Binance.
-    # gross_pnl = "PNL Terealisasi" di riwayat perdagangan Binance, pnl (net) = gross - fee entry - fee exit.
     pnl_synced = False
     gross_pnl = 0.0
     fee_entry = 0.0
@@ -1349,13 +1383,11 @@ def live_close(sym, reason, price=None):
 
     _coin_cooldown[sym] = close_ts + COIN_COOLDOWN_SEC
 
-    # FIX LOGIC BUG ON INVERTED DIRECTION SWITCH
     if not won:
         _last_failed_execution_side = side
 
         if not is_logic_inverted:
             is_logic_inverted = True
-            # Jika NORMAL LOSS di SHORT -> DIPAKSA LONG. Jika NORMAL LOSS di LONG -> DIPAKSA SHORT.
             _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
             print(f"  🔄 [MODE CHANGE] Posisi NORMAL {side} LOSS ({pnl:+.4f}U)! Pindah ke INVERTED — KUNCI arah eksekusi ke: {_inverted_forced_side}")
         else:
@@ -1368,8 +1400,6 @@ def live_close(sym, reason, price=None):
         forced_str = f" (Locked:{_inverted_forced_side})" if _inverted_forced_side else ""
         print(f"  ✅ [LOGIC STABLE] Posisi {side} PROFIT ({pnl:+.4f}U)! Mode Tetap: {current_mode}{forced_str}")
 
-    # FIX RACE CONDITION: baru sekarang slot dilepas — mode sudah ter-flip & cooldown koin sudah terpasang,
-    # jadi entry berikutnya pasti memakai mode/arah yang benar.
     with _lock:
         live_positions.pop(sym, None)
 
@@ -1394,6 +1424,9 @@ def live_close(sym, reason, price=None):
     if _stats["pnl"] > _stats["ath_pnl"]:
         _stats["ath_pnl"] = _stats["pnl"]
 
+    if _stats["pnl"] < _stats["atl_pnl"]:
+        _stats["atl_pnl"] = _stats["pnl"]
+
     ks_upd(pnl)
 
     if won:
@@ -1406,6 +1439,8 @@ def live_close(sym, reason, price=None):
     if reason == "SL": _stats["hard_sl"] += 1
     elif reason == "TP": _stats["tp_exit"] += 1
     elif reason == "LOSS_TIMEOUT": _stats["time_limit_exit"] += 1
+    elif reason == "PROFIT_TIMEOUT": _stats["profit_time_exit"] += 1
+    elif reason == "TRAIL_SL": _stats["trail_exit"] += 1
 
     trade_log.append({
         "sym": sym, "side": side, "entry": round(entry, 7),
@@ -1423,9 +1458,8 @@ def live_close(sym, reason, price=None):
     print_inline()
 
 def monitor_positions():
-    # v23.4: TP / SL + LOSS TIME LIMIT.
-    # Loss time limit: kalau posisi minus terus-menerus >= MAX_LOSS_HOLD_SECONDS -> cut.
-    # Kalau posisi kembali profit, timer minus di-reset.
+    # TP / SL + LOSS TIME LIMIT + PROFIT TIME LIMIT + TRAILING STOP
+    # (berlaku sama untuk posisi paper maupun real)
     for sym in list(live_positions.keys()):
         pos = live_positions.get(sym)
         if pos is None or pos.get("_r") or pos.get("_closing"): continue
@@ -1433,27 +1467,68 @@ def monitor_positions():
         px = price_live(sym)
         if px == 0: continue
 
-        side, tp_px, sl_px = pos["side"], pos["tp_price"], pos["sl_price"]
+        side, tp_px = pos["side"], pos["tp_price"]
+        entry = pos["entry"]
+
+        # ── TRAILING STOP (v23.8) ──────────────────────────────────────
+        if TRAIL_ENABLED:
+            if side == "LONG":
+                fav = px - entry
+                tp_dist = tp_px - entry
+            else:
+                fav = entry - px
+                tp_dist = entry - tp_px
+
+            if fav > pos.get("peak_fav", 0.0):
+                pos["peak_fav"] = fav
+            peak_fav = pos.get("peak_fav", 0.0)
+
+            if tp_dist > 0 and peak_fav >= TRAIL_ACTIVATE_PCT * tp_dist:
+                if side == "LONG":
+                    new_sl = entry + TRAIL_LOCK_PCT * peak_fav
+                    raise_sl = new_sl > pos["sl_price"]
+                else:
+                    new_sl = entry - TRAIL_LOCK_PCT * peak_fav
+                    raise_sl = new_sl < pos["sl_price"]
+
+                if raise_sl:
+                    pos["sl_price"] = new_sl
+                    if not pos.get("trail_active"):
+                        pos["trail_active"] = True
+                        print(f"  🧷 [TRAILING ON] {sym} {side} profit sudah {TRAIL_ACTIVATE_PCT*100:.0f}% dari TP — SL naik ke {new_sl:.6g} (kunci {TRAIL_LOCK_PCT*100:.0f}% dari profit tertinggi)")
+
+        sl_px = pos["sl_price"]
+        sl_reason = "TRAIL_SL" if pos.get("trail_active") else "SL"
 
         if side == "LONG":
             if px >= tp_px: live_close(sym, "TP", tp_px); continue
-            if px <= sl_px: live_close(sym, "SL", sl_px); continue
+            if px <= sl_px: live_close(sym, sl_reason, sl_px); continue
         elif side == "SHORT":
             if px <= tp_px: live_close(sym, "TP", tp_px); continue
-            if px >= sl_px: live_close(sym, "SL", sl_px); continue
+            if px >= sl_px: live_close(sym, sl_reason, sl_px); continue
 
-        # ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────
-        entry = pos["entry"]
+        # ── LOSS TIME LIMIT + PROFIT TIME LIMIT ────────────────────────
         in_loss = (px < entry) if side == "LONG" else (px > entry)
+        in_profit = (px > entry) if side == "LONG" else (px < entry)
+        now = time.time()
+
         if in_loss:
-            now = time.time()
+            pos["profit_since"] = None
             if pos.get("loss_since") is None:
-                pos["loss_since"] = now          # mulai hitung durasi minus
+                pos["loss_since"] = now
             elif now - pos["loss_since"] >= MAX_LOSS_HOLD_SECONDS:
                 live_close(sym, "LOSS_TIMEOUT", px)
                 continue
         else:
-            pos["loss_since"] = None             # kembali profit -> timer minus di-reset
+            pos["loss_since"] = None
+            if in_profit:
+                if pos.get("profit_since") is None:
+                    pos["profit_since"] = now
+                elif now - pos["profit_since"] >= MAX_PROFIT_HOLD_SECONDS:
+                    live_close(sym, "PROFIT_TIMEOUT", px)
+                    continue
+            else:
+                pos["profit_since"] = None
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  SCANNER THREAD & STRICT FILTERS
@@ -1486,8 +1561,6 @@ def scan_one(sym):
         if orig_direction is None or orig_direction not in ("LONG", "SHORT"):
             return None
 
-        # FIX DEADLOCK INVERTED: saat INVERTED arah eksekusi sudah dikunci (_inverted_forced_side),
-        # jadi sinyal analisa apa pun (LONG/SHORT) yang lolos filter & skor boleh dipakai.
         if is_logic_inverted and _inverted_forced_side:
             execution_side = _inverted_forced_side
         else:
@@ -1543,6 +1616,11 @@ def top_movers(syms, n=30):
     mv = [(s, abs(d["pct"])) for s, d in tk.items() if s in ss]
     return [s for s, _ in sorted(mv, key=lambda x: x[1], reverse=True)[:n]]
 
+def _acc_mode_label() -> str:
+    if PAPER_ONLY:
+        return "FULL PAPER"
+    return "DEMO TESTNET" if USE_DEMO_ACCOUNT else "REAL MAINNET"
+
 def print_inline():
     n = _stats["wins"] + _stats["losses"]
     wr = _stats["wins"] / n * 100 if n else 0
@@ -1550,9 +1628,9 @@ def print_inline():
     mode_str = "INVERTED" if is_logic_inverted else "NORMAL"
     forced_str = f"({_inverted_forced_side})" if _inverted_forced_side else ""
     failed_str = f"| SameSideLock:{_last_failed_execution_side}" if _last_failed_execution_side else ""
-    acc_mode = "DEMO TESTNET" if USE_DEMO_ACCOUNT else "REAL MAINNET"
-    print(f"        ┌ [API ENGINE v23.5 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
-    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} LossTO:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
+    acc_mode = _acc_mode_label()
+    print(f"        ┌ [ENGINE v23.9 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
+    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} TrailSL:{_stats['trail_exit']} LossTO:{_stats['time_limit_exit']} ProfitTO:{_stats['profit_time_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
 
 def print_full():
     n = _stats["wins"] + _stats["losses"]
@@ -1562,16 +1640,16 @@ def print_full():
     forced_str = f" [{_inverted_forced_side} ONLY]" if _inverted_forced_side else ""
     now_wita = datetime.now(tz=WITA_TZ).strftime("%H:%M:%S WITA")
     failed_str = f" [SAME-SIDE GUARD ACTIVE: {_last_failed_execution_side}]" if _last_failed_execution_side else ""
-    acc_mode = "DEMO TESTNET" if USE_DEMO_ACCOUNT else "REAL MAINNET"
+    acc_mode = _acc_mode_label()
     tp_u, sl_u = tp_sl_usdt()
     
     print(f"\n  {'─'*72}")
     print(f"    🔔 INSTITUTIONAL SCALPING DASHBOARD ({acc_mode} | MODE: {mode_str}{forced_str}){failed_str} [{now_wita}]")
     print(f"    🎯 {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']}")
-    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m")
-    print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U")
+    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m | ProfitTimeLimit:{MAX_PROFIT_HOLD_SECONDS/60:.0f}m | Trail:{TRAIL_ACTIVATE_PCT*100:.0f}%->{TRAIL_LOCK_PCT*100:.0f}%")
+    print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U | ATL PnL (Minus Terbesar):{_stats['atl_pnl']:+.5f}U")
     print(f"    🏆 Best Win:{_stats['best']:+.5f}U | 💥 Worst Loss:{_stats['worst']:+.5f}U")
-    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | LossTimeout:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
+    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | TrailSL:{_stats['trail_exit']} | LossTimeout:{_stats['time_limit_exit']} | ProfitTimeout:{_stats['profit_time_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
 
     if trade_log:
         print(f"    {'─'*68}\n    📋 Last 5 Trades (Makassar / WITA Timezone):")
@@ -1580,7 +1658,7 @@ def print_full():
             in_t = t.get("in_wita", "--:--:--")
             out_t = t.get("out_wita", "--:--:--")
             mode_lbl = f"[{t.get('mode', 'NORMAL')}]"
-            print(f"        {em} {t['sym']:<12} {t['side']:<5} {mode_lbl:<10} {t['pnl']:+.5f}U (G:{t.get('gross', 0.0):+.4f}{'*' if t.get('est') else ''}) {t['hold']}s — {t['reason']:<12} | In:{in_t} Out:{out_t}")
+            print(f"        {em} {t['sym']:<12} {t['side']:<5} {mode_lbl:<17} {t['pnl']:+.5f}U (G:{t.get('gross', 0.0):+.4f}{'*' if t.get('est') else ''}) {t['hold']}s — {t['reason']:<14} | In:{in_t} Out:{out_t}")
     print(f"  {'─'*72}")
 
 def t_monitor():
@@ -1720,10 +1798,10 @@ def handle_depth_multiplex(msg):
         _log_err(f"handle_depth_multiplex", e)
 
 def run_bot():
-    acc_type_str = "BINANCE FUTURES DEMO (TESTNET)" if USE_DEMO_ACCOUNT else "BINANCE FUTURES REAL MAINNET"
+    acc_type_str = "FULL PAPER (TANPA ORDER KE BINANCE)" if PAPER_ONLY else ("BINANCE FUTURES DEMO (TESTNET)" if USE_DEMO_ACCOUNT else "BINANCE FUTURES REAL MAINNET")
     tp_u, sl_u = tp_sl_usdt()
     print("╔════════════════════════════════════════════════════════════════════╗")
-    print(f"║  💎 BOT SCALPING v23.5 — LIVE BINANCE API EXECUTION ENGINE         ║")
+    print(f"║  💎 BOT SCALPING v23.9 — {'FULL PAPER MODE' if PAPER_ONLY else 'LIVE EXECUTION ENGINE':<42} ║")
     print(f"║  MODE AKUN: {acc_type_str:<51} ║")
     print("║  1. Mode Awal: NORMAL (Arah Bebas Sesuai Sinyal Indikator)         ║")
     print("║  2. Strict Filter: Volume Ratio >= 0.85 & ADX >= 20 (Anti-Sideway) ║")
@@ -1731,14 +1809,19 @@ def run_bot():
     print(f"║  4. Target Mingguan = ${weekly_target_usdt():.2f} (margin ${ORDER_USDT:.2f}) | Reset Senin WITA     ║")
     print(f"║  5. Margin=${ORDER_USDT:.2f} | TP=+${tp_u:.2f} | SL=-${sl_u:.2f} per trade               ║")
     print(f"║  6. Loss Time Limit: cut kalau minus terus {MAX_LOSS_HOLD_SECONDS/60:.0f} menit (reset jika profit) ║")
-    print(f"║  7. Paper Warm-Up: {'AKTIF (paper dulu, real mulai INVERTED)' if PAPER_START_ENABLED else 'NONAKTIF (langsung real)':<46} ║")
+    if PAPER_ONLY:
+        print("║  7. FULL PAPER: semua trade virtual, statistik tetap dicatat       ║")
+    else:
+        print(f"║  7. Paper Warm-Up: {'AKTIF (paper dulu, real mulai INVERTED)' if PAPER_START_ENABLED else 'NONAKTIF (langsung real)':<46} ║")
+    print(f"║  8. Profit Time Limit: close kalau profit terus {MAX_PROFIT_HOLD_SECONDS/60:.0f} mnt (reset jika minus) ║")
+    print(f"║  9. Trailing: aktif di {TRAIL_ACTIVATE_PCT*100:.0f}% TP, SL naik ke {TRAIL_LOCK_PCT*100:.0f}% profit tertinggi (ratchet)   ║")
     print("╚════════════════════════════════════════════════════════════════════╝")
     
     try:
         info = _rest_call("startup_exchange_info", client.futures_exchange_info, retries=0)
         valid = {s["symbol"] for s in info["symbols"] if s["status"] == "TRADING"}
     except Exception as e:
-        raise RuntimeError(f"Gagal membaca exchangeInfo dari API Binance ({acc_type_str}): {e}")
+        raise RuntimeError(f"Gagal membaca exchangeInfo dari API Binance: {e}")
 
     syms = list(dict.fromkeys([s for s in SYMBOLS if s in valid]))
 
@@ -1778,14 +1861,16 @@ def run_bot():
         guard_status = f" | Guard:[{_last_failed_execution_side}]" if _last_failed_execution_side else ""
         print(f"\n{'═'*68}")
         print(f"  #{cycle} {now_wita} WITA | BTC_5M:{_macro['btc']} Mode:[{mode_str}{forced_str}]{guard_status} ActivePos:({len(live_positions)}/{MAX_POSITIONS}) PnL:{_stats['pnl']:+.4f}U | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
-        if _paper_phase:
+        if PAPER_ONLY:
+            print("  📝 FULL PAPER AKTIF — semua posisi virtual (tanpa order ke Binance), statistik tetap dicatat")
+        elif _paper_phase:
             print("  📝 PAPER WARM-UP AKTIF — entry masih virtual (tanpa order & tanpa statistik) sampai ada paper LOSS, lalu REAL mulai di mode INVERTED")
 
         wk_target = weekly_target_check()
         if wk_target[0]: print(f"  🎯 WEEKLY PAUSED: {wk_target[1]} — Menunggu Hari Senin untuk Reset OOT")
         elif (k := ks_check())[0]: print(f"  🚨 KS:{k[1]}")
         elif slots == 0: print(f"  ✅ Slots Full — Monitoring Posisi Terbuka")
-        else: print(f"  🔍 Slot Kosong — Scanning Signal ({'DEMO' if USE_DEMO_ACCOUNT else 'REAL'} | Mode: {mode_str}{forced_str})...")
+        else: print(f"  🔍 Slot Kosong — Scanning Signal ({'PAPER' if PAPER_ONLY else ('DEMO' if USE_DEMO_ACCOUNT else 'REAL')} | Mode: {mode_str}{forced_str})...")
         if cycle % 30 == 0: print_full()
         time.sleep(SCAN_INTERVAL)
 
